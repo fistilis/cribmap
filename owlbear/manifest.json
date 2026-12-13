@@ -1,6 +1,6 @@
 {
   "name": "Cribmap",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "manifest_version": 1,
   "description": "Layered GM crib notes: hidden pins, NPC notes, tiered checks, counters and fog zones.",
   "background_url": "/cribmap/owlbear/background.html",

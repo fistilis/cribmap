@@ -194,8 +194,10 @@ async function renderLoad() {
     <select id="bundled"><option value="">— bundled encounters —</option>${bundled.map((b) => `<option value="${esc(b.file)}">${esc(b.title)}</option>`).join("")}</select>
     <label>…or open a file <input type="file" id="file" accept=".json,application/json"></label>
     <textarea id="json" rows="6" placeholder="…or paste encounter JSON here"></textarea>
-    <div class="sub">Places the map, NPC tokens, hidden pins and fog. Loading again updates notes in place (matched by key) and never moves things you've dragged.</div>
+    <div class="sub">Places the map, NPC tokens, hidden pins and fog. Loading again is safe: it never moves, deletes or overwrites anything you changed in Owlbear. Items you edited or deleted are skipped and listed below.</div>
+    <label class="inline"><input type="checkbox" id="overwrite"> Overwrite my Owlbear edits and restore things I deleted</label>
     <div class="actions"><button id="place" class="primary">Place on map</button></div>
+    <div id="loadReport" class="sub"></div>
     <h4>Export</h4>
     <div class="actions"><button id="export">Export scene to box above</button></div>
     <h4>Table display</h4>
@@ -210,7 +212,7 @@ async function renderLoad() {
 
   $("bundled").onchange = async (e) => { if (e.target.value) $("json").value = await (await fetch(url(`../examples/${e.target.value}`))).text(); };
   $("file").onchange = async (e) => { const f = e.target.files[0]; if (f) $("json").value = await f.text(); };
-  $("place").onclick = () => placeEncounter($("json").value);
+  $("place").onclick = () => placeEncounter($("json").value, $("overwrite").checked);
   $("export").onclick = exportScene;
   [["hudIntel", "intel"], ["hudAlarm", "alarm"], ["hudDial", "dial"]].forEach(([id, k]) => $(id).onchange = (e) =>
     patchState(OBR, (s) => { s.showOnHud[k] = e.target.checked; return s; }));
@@ -225,12 +227,25 @@ async function renderLoad() {
   };
 }
 
+// Two-way safety: every item the loader writes is stamped with a hash of the content it wrote.
+// If the hash no longer matches, the GM edited that item in Owlbear and a reload must not overwrite it.
+const LOADED_KEY = `${ID}/loaded`; // scene metadata: keys this scene has ever loaded (to tell "deleted" from "new")
+const CONTENT_FIELDS = { [PIN_KEY]: ["title", "role", "notes", "checks"], [ALARM_KEY]: ["title", "weight", "disable", "notes"] };
+function contentHash(kind, meta) {
+  const o = {};
+  for (const f of CONTENT_FIELDS[kind]) o[f] = meta?.[f] ?? null;
+  const str = JSON.stringify(o);
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
 function setText(builder, text) {
   if (typeof builder.plainText === "function") builder.plainText(text);
   return builder;
 }
 
-async function placeEncounter(text) {
+async function placeEncounter(text, overwrite = false) {
   let enc;
   try { enc = JSON.parse(text); } catch (e) { OBR.notification.show(`Bad JSON: ${e.message}`, "ERROR"); return; }
   if (!(await OBR.scene.isReady())) { OBR.notification.show("Open a scene first", "WARNING"); return; }
@@ -239,12 +254,35 @@ async function placeEncounter(text) {
   const existing = await OBR.scene.items.getItems((i) => keyOf(i));
   const byKey = new Map(existing.map((i) => [keyOf(i), i]));
   const add = [], upd = [];
+  const skippedEdited = [], skippedDeleted = [];
+  const sceneMeta = await OBR.scene.getMetadata();
+  const loaded = new Set(sceneMeta[LOADED_KEY] || []);
+  const fileKeys = [];
+  // true if this key should be created now (new), false if the GM deleted it and we must respect that
+  const mayCreate = (key, title) => {
+    fileKeys.push(key);
+    if (loaded.has(key) && !overwrite) { skippedDeleted.push(title); return false; }
+    return true;
+  };
+  // queue a content update on an existing item unless the GM edited it in Owlbear
+  const safeUpdate = (item, kind, incoming, extra = {}) => {
+    fileKeys.push(incoming.key);
+    const cur = item.metadata[kind] || {};
+    const curHash = contentHash(kind, cur);
+    const newHash = contentHash(kind, incoming);
+    if (curHash === newHash) { if (cur.srcHash !== newHash) upd.push({ id: item.id, kind, meta: { ...cur, srcHash: newHash } }); return; }
+    const editedHere = cur.srcHash ? curHash !== cur.srcHash : true; // unknown history: assume edited, be safe
+    if (editedHere && !overwrite) { skippedEdited.push(incoming.title); return; }
+    upd.push({ id: item.id, kind, meta: { ...cur, ...incoming, srcHash: newHash }, ...extra });
+  };
+  const stamp = (kind, meta) => ({ ...meta, srcHash: contentHash(kind, meta) });
   const absUrl = (p) => /^https?:/.test(p) ? p : url(p);
   const tokenImage = (t) => t.image ? absUrl(t.image)
     : url(`../assets/tokens/letters/${encodeURIComponent(letterOf(t.glyph))}-${PALETTE.includes(t.color) ? t.color : "gray"}.png`);
 
   // Map image
-  if (enc.map && !byKey.has(enc.map.url)) {
+  if (enc.map && byKey.has(enc.map.url)) fileKeys.push(enc.map.url);
+  if (enc.map && !byKey.has(enc.map.url) && mayCreate(enc.map.url, "Map image")) {
     const m = enc.map;
     add.push(buildImage({ width: m.width, height: m.height, mime: m.url.endsWith(".png") ? "image/png" : "image/jpeg", url: absUrl(m.url) },
       { dpi: m.dpi, offset: { x: 0, y: 0 } })
@@ -255,22 +293,24 @@ async function placeEncounter(text) {
   // Hidden pins (labels)
   (enc.pins || []).forEach((p, idx) => {
     const meta = { key: p.key, order: idx, title: p.title, notes: p.notes || "", checks: p.checks || [] };
-    if (byKey.has(p.key)) { upd.push({ id: byKey.get(p.key).id, kind: PIN_KEY, meta, text: `📍 ${p.title}` }); return; }
+    if (byKey.has(p.key)) { safeUpdate(byKey.get(p.key), PIN_KEY, meta, { text: `📍 ${p.title}` }); return; }
+    if (!mayCreate(p.key, p.title)) return;
     add.push(buildLabel().plainText(`📍 ${p.title}`)
       .position({ x: (p.x ?? 1) * dpi, y: (p.y ?? 1 + idx) * dpi })
       .layer("TEXT").visible(!(p.hidden ?? true)).name(p.title)
-      .metadata({ [PIN_KEY]: meta }).build());
+      .metadata({ [PIN_KEY]: stamp(PIN_KEY, meta) }).build());
   });
 
   // NPC tokens with notes
   (enc.tokens || []).forEach((t, idx) => {
     const meta = { key: t.key, order: 100 + idx, title: t.name, role: t.role, notes: t.notes || "", checks: t.checks || [] };
-    if (byKey.has(t.key)) { upd.push({ id: byKey.get(t.key).id, kind: PIN_KEY, meta }); return; }
+    if (byKey.has(t.key)) { safeUpdate(byKey.get(t.key), PIN_KEY, meta); return; }
+    if (!mayCreate(t.key, t.name)) return;
     const size = t.size || 256;
     const b = buildImage({ width: size, height: size, mime: "image/png", url: tokenImage(t) }, { dpi: size, offset: { x: size / 2, y: size / 2 } })
       .position({ x: (t.x + 0.5) * dpi, y: (t.y + 0.5) * dpi })
       .layer("CHARACTER").visible(!t.hidden).name(t.name)
-      .metadata({ [PIN_KEY]: meta });
+      .metadata({ [PIN_KEY]: stamp(PIN_KEY, meta) });
     add.push(setText(b, t.name).build());
   });
 
@@ -278,7 +318,8 @@ async function placeEncounter(text) {
   (enc.labels || []).forEach((l) => {
     const key = l.key || `label-${l.text}`;
     const meta = { key, title: l.text };
-    if (byKey.has(key)) return;
+    if (byKey.has(key)) { fileKeys.push(key); return; }
+    if (!mayCreate(key, `Label: ${l.text}`)) return;
     add.push(buildLabel().plainText(l.text)
       .position({ x: l.x * dpi, y: l.y * dpi })
       .layer("TEXT").visible(!l.hidden).locked(true).name(l.text)
@@ -288,16 +329,18 @@ async function placeEncounter(text) {
   // Alarm devices
   (enc.alarms || []).forEach((a, idx) => {
     const meta = { key: a.key, title: a.title, weight: a.weight ?? 2, state: "armed", disable: a.disable || "", notes: a.notes || "" };
-    if (byKey.has(a.key)) { const prev = byKey.get(a.key).metadata[ALARM_KEY]; upd.push({ id: byKey.get(a.key).id, kind: ALARM_KEY, meta: { ...meta, state: prev.state } }); return; }
+    if (byKey.has(a.key)) { const prev = byKey.get(a.key).metadata[ALARM_KEY]; safeUpdate(byKey.get(a.key), ALARM_KEY, { ...meta, state: prev.state }); return; }
+    if (!mayCreate(a.key, a.title)) return;
     add.push(buildLabel().plainText(`${ALARM_STATES.armed} · ${a.title}`)
       .position({ x: (a.x ?? 10) * dpi, y: (a.y ?? 1 + idx) * dpi })
       .layer("TEXT").visible(!a.hidden).name(a.title)
-      .metadata({ [ALARM_KEY]: meta }).build());
+      .metadata({ [ALARM_KEY]: stamp(ALARM_KEY, meta) }).build());
   });
 
-  // Fog zones (rectangles on the FOG layer). Revealed zones are deleted, so re-adding them re-fogs.
+  // Fog zones (rectangles on the FOG layer). A revealed zone counts as deleted: it only comes back with "Overwrite".
   (enc.fog || []).forEach((f) => {
-    if (byKey.has(f.key)) return;
+    if (byKey.has(f.key)) { fileKeys.push(f.key); return; }
+    if (!mayCreate(f.key, `Fog: ${f.title}`)) return;
     add.push(buildShape().shapeType("RECTANGLE").width(f.w * dpi).height(f.h * dpi)
       .position({ x: f.x * dpi, y: f.y * dpi }).layer("FOG")
       .fillColor("#222222").fillOpacity(1).strokeWidth(0).strokeOpacity(0).locked(true).name(`Fog: ${f.title}`)
@@ -312,6 +355,12 @@ async function placeEncounter(text) {
       if (u.text && it.text) it.text.plainText = u.text;
     }
   });
+  await OBR.scene.setMetadata({ [LOADED_KEY]: [...new Set([...loaded, ...fileKeys])] });
+  const report = [];
+  if (skippedEdited.length) report.push(`<b>Kept your Owlbear edits</b> (file changes not applied): ${skippedEdited.map(esc).join(", ")}`);
+  if (skippedDeleted.length) report.push(`<b>Left deleted/revealed</b>: ${skippedDeleted.map(esc).join(", ")}`);
+  if ($("loadReport")) $("loadReport").innerHTML = report.length ? report.join("<br>") + `<br>Tick “Overwrite…” and load again to force them.` : "No conflicts.";
+
   await patchState(OBR, (s) => {
     if (enc.tiers) s.tiers = enc.tiers;
     if (enc.alarmMax) s.alarmMax = enc.alarmMax;
@@ -326,7 +375,8 @@ async function placeEncounter(text) {
     }
     return s;
   });
-  OBR.notification.show(`${enc.title || "Encounter"}: ${add.length} added, ${upd.length} updated`, "SUCCESS");
+  const skipped = skippedEdited.length + skippedDeleted.length;
+  OBR.notification.show(`${enc.title || "Encounter"}: ${add.length} added, ${upd.length} updated${skipped ? `, ${skipped} skipped to protect your edits` : ""}`, skipped ? "WARNING" : "SUCCESS");
 }
 
 async function exportScene() {
